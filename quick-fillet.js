@@ -100,6 +100,7 @@ let _qfHoverEdge  = null;      // chaîne actuellement survolée
 let _qfHoverS     = 0;         // abscisse curviligne du point snappé sur _qfHoverEdge
 let _qfSegs       = 32;
 let _qfMode       = 'round';   // 'round' | 'chamfer'  (miroir de _qfFin.kind, gardé pour compat)
+let _qfTarget     = 'all';     // 'all' | 'selection' — shared Preview / Apply target
 let _qfOcctPick   = false;     // true : le clic toggle une arête dans la sélection OCCT
 let _qfOcctSel    = new Set(); // indices dans _qfChains retenus pour le fillet OCCT sélectif
 let _qfOcctSelTubes = new Map(); // idx chain -> Group de tubes doré persistant
@@ -115,6 +116,9 @@ let _qfPickInfo = new Map();             // idx chaîne -> {pt, n} point + norma
 let _qfLastHit = null;                   // dernier point survolé sur la pièce {pt, n}
 let _qfCornerTubes = [];                 // aperçu violet des coins traités automatiquement
 const _QF_COL_PICK=0xffd23f, _QF_COL_GFIL=0xff9f1c, _QF_COL_GCHA=0x3ec9f0, _QF_COL_CORNER=0xc77dff;
+let _qfPreviewData=null;                 // validated OCCT result, not yet part of the scene
+let _qfPreviewView=null;                 // separate renderer and its event handlers
+let _qfBusy=false;
 
 function toggleQuickFillet(){
   if(_qfActive){ _qfExit(); return; }
@@ -122,17 +126,34 @@ function toggleQuickFillet(){
   if(!src){ nasLog('WARN','QF: select a solid object first'); return; }
   _qfSrcObj = src;
   _qfActive = true;
+  _qfTarget = 'all';
   const b=document.getElementById('tbx-quickfillet'); if(b) b.classList.add('active');
   ren.domElement.style.cursor='crosshair';
   const m=document.getElementById('qf-modal');
   if(m){ m.classList.add('open');
     _qfSyncUI();
-    // [v5] modal plus haut : on se cale sur sa hauteur réelle au lieu de 300 px
-    const h=m.offsetHeight||600, w=m.offsetWidth||380;
-    m.style.left=Math.max(196,innerWidth-w-20)+'px';
-    m.style.top=Math.max(34,innerHeight-h-32)+'px'; }
+    _qfPlaceModal(); }
   _qfScanAndShow();
-  nasLog('QF','Quick Fillet v5 — fillet const/variable · chamfer d×45° / d1×d2 / d×α / throat · corners · groups');
+  nasLog('QF','Fillet / Chamfer — choose a finish, select edges, then preview.');
+}
+function _qfPlaceModal(){
+  const m=document.getElementById('qf-modal'); if(!m) return;
+  const w=m.offsetWidth||380, h=m.offsetHeight||320;
+  const props=document.getElementById('ppn');
+  const pr=props&&getComputedStyle(props).display!=='none'&&props.getBoundingClientRect();
+  // Open beside Properties, as in the main CAD workspace; fall back to the right half.
+  const preferredX=pr&&pr.width&&pr.left<innerWidth ? pr.left-w-8 : innerWidth*0.58-w/2;
+  const preferredY=innerHeight*0.24;
+  m.style.left=Math.max(8,Math.min(innerWidth-w-8,preferredX))+'px';
+  m.style.top=Math.max(34,Math.min(innerHeight-h-36,preferredY))+'px';
+  m.style.right='auto'; m.style.bottom='auto';
+}
+function _qfKeepInViewport(){
+  const m=document.getElementById('qf-modal');
+  if(!m?.classList.contains('open')) return;
+  const r=m.getBoundingClientRect();
+  m.style.left=Math.max(8,Math.min(innerWidth-r.width-8,r.left))+'px';
+  m.style.top=Math.max(34,Math.min(innerHeight-r.height-36,r.top))+'px';
 }
 
 function _qfMakeTube(edge, mat, rMul){
@@ -182,7 +203,7 @@ function _qfScanAndShow(){
     const grp = _qfMakeChainGroup(c.pts,c.closed,mat);
     scene.add(grp); _qfEdgeTubes.push(grp);
   }
-  _qfSetStatus(`${_qfChains.length} chains (${nClosed} loops) — hover + click`);
+  _qfSetStatus(`${_qfChains.length} edge chains (${nClosed} loops) — choose all or pick edges`);
   _camDirty=true;
 }
 
@@ -198,8 +219,22 @@ function _qfClearHover(){
 
 function _qfOcctPickToggle(){
   _qfOcctPick=!_qfOcctPick;
-  document.getElementById('qf-occtpick')?.classList.toggle('active',_qfOcctPick);
-  _qfSetStatus(_qfOcctPick?'🖱 Click the edges to finish (click again to remove) — the face you click is the reference face':'Select an object then ⌐R');
+  if(_qfOcctPick) _qfTarget='selection';
+  _qfUpdSelBtn();
+  _qfSetStatus(_qfOcctPick
+    ?'Click edges to select or deselect them; click Pick edges again to pause'
+    :`${_qfSelCount()} selected edge(s) — picking paused`);
+}
+function _qfTargetAll(){
+  if(_qfTarget!=='all' || _qfSelCount()) _qfSelClearAll();
+  _qfTarget='all'; _qfOcctPick=false;
+  _qfUpdSelBtn();
+  _qfSetStatus('All sharp edges selected — Preview or Apply');
+}
+function _qfRun(preview){
+  const selectedOnly=_qfTarget==='selection';
+  if(selectedOnly&&!_qfSelCount()) return;
+  return preview?_qfPreview(selectedOnly):_occtFilletAll(selectedOnly);
 }
 // Nombre total d'arêtes à traiter en mode sélection (piquées + groupes figés)
 function _qfSelCount(){
@@ -209,10 +244,23 @@ function _qfSelCount(){
 }
 function _qfUpdSelBtn(){
   const n=_qfSelCount();
-  const btn=document.getElementById('qf-occt-sel');
-  if(btn){btn.textContent=`⬡ Apply selection (${n})`;btn.disabled=(n===0);}
+  const selected=_qfTarget==='selection';
+  const all=document.getElementById('qf-occt');
+  if(all){all.classList.toggle('active',!selected);all.setAttribute('aria-pressed',String(!selected));}
+  const pick=document.getElementById('qf-occtpick');
+  if(pick){
+    pick.classList.toggle('active',selected);
+    pick.textContent=selected?`🖱 ${_qfOcctPick?'Picking':'Selected'} edges (${n})`:'🖱 Pick edges';
+    pick.setAttribute('aria-pressed',String(selected));
+    pick.title=selected?(_qfOcctPick?'Click to pause edge picking':'Click to resume edge picking'):'Click to select specific edges';
+  }
+  for(const id of ['qf-preview-run','qf-apply-run']){
+    const btn=document.getElementById(id);
+    if(btn) btn.disabled=selected&&n===0;
+  }
   const ga=document.getElementById('qf-grp-add');
   if(ga) ga.disabled=(_qfOcctSel.size===0);
+  if(_qfPreviewData) _qfPreviewClose();
 }
 // Retire une chaîne d'un groupe figé (et son tube coloré)
 function _qfGroupDropIdx(g, idx){
@@ -264,6 +312,7 @@ function _qfOcctSetSel(idx, add){
 // poche, marches, coins intérieurs).
 function _qfPresetZone(zone){
   if(!_qfChains.length||!_qfSrcObj) return;
+  _qfTarget='selection';
   const bb=_bboxCache.get(_qfSrcObj.mesh)||new THREE.Box3().setFromObject(_qfSrcObj.mesh);
   const diag=bb.getSize(new THREE.Vector3()).length();
   const tol=Math.max(0.05,diag*0.01);
@@ -277,6 +326,7 @@ function _qfPresetZone(zone){
     if(pick(c)&&!_qfOcctSel.has(idx)){ _qfOcctSetSel(idx,true); n++; }
   });
   _qfLastHit=saveHit;
+  _qfUpdSelBtn();
   const names={top:'top',bottom:'bottom',corners:'corner (vertical)',concave:'concave'};
   _qfSetStatus(n?`${n} ${names[zone]||zone} edge(s) added · ${_qfFinLabel(_qfCurFinish())}`:`⚠ No ${names[zone]||zone} edge found`,n?'var(--success)':'var(--warn)');
 }
@@ -284,9 +334,8 @@ function _qfOcctClearSel(){
   for(const g of _qfOcctSelTubes.values()) _qfDisposeGroup(g);
   _qfOcctSelTubes.clear(); _qfOcctSel.clear(); _qfPickInfo.clear();
   _qfDragSel=false; _qfDragLastIdx=-1;
-  _qfUpdSelBtn();
   _qfOcctPick=false;
-  document.getElementById('qf-occtpick')?.classList.remove('active');
+  _qfUpdSelBtn();
 }
 function _qfGroupsClear(){
   for(const g of _qfGroups) for(const t of g.tubes.values()) _qfDisposeGroup(t);
@@ -374,6 +423,7 @@ function _qfUpdCornerPreview(){
 }
 
 function _qfExit(){
+  _qfPreviewClose();
   _qfActive=false; _qfSrcObj=null; _qfChains=[];
   _qfClearTubes(); _qfClearHover(); _qfOcctClearSel(); _qfGroupsClear();
   for(const g of _qfCornerTubes) _qfDisposeGroup(g); _qfCornerTubes=[];
@@ -384,10 +434,12 @@ function _qfExit(){
 }
 
 function _qfSeg(v){
+  if(_qfPreviewData) _qfPreviewClose();
   _qfSegs=v;
   document.getElementById('qf-vs').textContent=v;
   document.querySelectorAll('#qf-segbtns .vb-btn').forEach(b=>b.classList.remove('active'));
   [...document.querySelectorAll('#qf-segbtns .vb-btn')].find(b=>+b.textContent===v)?.classList.add('active');
+  _qfSyncUI();
 }
 
 // ── [v5] Pinceau de finition : état → UI (source de vérité = _qfFin) ─────────
@@ -442,14 +494,14 @@ function _qfCornerFinish(){
 // Un clic règle finition + coins + arêtes (tailles de la planche, à ajuster) ;
 // rien n'est calculé tant qu'on n'a pas cliqué Apply / All.
 const _QF_RECIPE_HINT={
-  fillet:'① Fillet R5 on the top edges + corners — adjust R, then Apply selection',
-  chamfer:'② Chamfer 3 × 45° on the top edges — adjust d, then Apply selection',
-  rcorners:'③ Rounded corners R10 — adjust R, then Apply selection',
-  bcorners:'④ Bevelled corners 8 × 45° — adjust d, then Apply selection',
-  double:'⑤ Corners R8 first, then chamfer 2 × 45° around them — Apply selection',
+  fillet:'① Fillet R5 on the top edges + corners — adjust R, then Preview or Apply',
+  chamfer:'② Chamfer 3 × 45° on the top edges — adjust d, then Preview or Apply',
+  rcorners:'③ Rounded corners R10 — adjust R, then Preview or Apply',
+  bcorners:'④ Bevelled corners 8 × 45° — adjust d, then Preview or Apply',
+  double:'⑤ Corners R8 first, then chamfer 2 × 45° around them — Preview or Apply',
   var:'⑥ Click the edge near the end that gets R1 (R3), the other end gets R2 (R8)',
   inner:'⑥ Click the rim edges of the pocket / hollow (inner chamfer 4 × 45°)',
-  multi:'⑥ Pick the R4 edges, ＋ Group, set R6, pick the others, Apply selection',
+  multi:'⑥ Pick the R4 edges, ＋ Group, set R6, pick the others, then Preview or Apply',
   da:'⑥ Click the edge ON the face that carries the 5 mm (30° from that face)'
 };
 function _qfRecipe(v){
@@ -475,6 +527,7 @@ function _qfRecipe(v){
   nasLog('QF','Preset: '+_QF_RECIPE_HINT[v].split(' — ')[0]);
 }
 function _qfSyncUI(){
+  if(_qfPreviewData) _qfPreviewClose();
   const f=_qfFin, $=id=>document.getElementById(id);
   const act=(id,on)=>{ const e=$(id); if(e) e.classList.toggle('active',!!on); };
   const show=(el,on)=>{ if(el) el.style.display=on?'':'none'; };
@@ -514,16 +567,15 @@ function _qfSyncUI(){
   const vc=$('qf-vc');
   if(vc){ vc.disabled=!(_qfCorner.mode==='round'||_qfCorner.mode==='chamfer');
           if(vc!==document.activeElement) vc.value=+(+_qfCorner.size).toFixed(2); }
-  const occ=$('qf-occt');
-  if(occ) occ.textContent=`⬡ All sharp edges · ${_qfFinLabel(_qfCurFinish())}`
-    +(_qfCorner.mode==='round'?` + corners R${+_qfCorner.size.toFixed(2)}`:_qfCorner.mode==='chamfer'?` + corners C${+_qfCorner.size.toFixed(2)}`:_qfCorner.mode==='vif'?' · corners sharp':'');
+  const extras=[];
+  if(isF&&f.law==='var') extras.push('Variable radius');
+  if(!isF&&f.type!=='sym') extras.push('Chamfer profile');
+  if(_qfCorner.mode!=='idem') extras.push('Corners');
+  if(_qfSegs!==32) extras.push(`${_qfSegs} segments`);
+  const summary=$('qf-advanced-summary');
+  if(summary) summary.textContent=extras.length?extras.join(' · '):'Default';
   _qfUpdSelBtn();
-  // le modal grandit/rapetisse selon le type : on le garde entièrement visible
-  const mod=$('qf-modal');
-  if(mod&&mod.classList.contains('open')&&typeof innerHeight==='number'&&mod.getBoundingClientRect){
-    const r=mod.getBoundingClientRect();
-    if(r.height&&r.bottom>innerHeight-6) mod.style.top=Math.max(34,innerHeight-r.height-6)+'px';
-  }
+  _qfKeepInViewport();
 }
 
 function _qfSetStatus(msg,col){
@@ -809,10 +861,9 @@ function _qfScanChains(targetObj){
 // jsDelivr is NOT usable: it caps files at 50 MB.
 // validated end-to-end in Node before integration (cube 12 tris → 26
 // faces = 6 planar + 12 cylindrical + 8 spherical corners, vol 7798.5).
-// Known limit: tessellated cylinders stay faceted (UnifySameDomain merges
-// planar facets only — analytic surface recovery is Gorgone V5 territory).
-// Embind instances are not .delete()d (few MB per run in WASM heap, 2 GB
-// cap — acceptable for interactive one-shot use).
+// Known primitives and CSG histories now use analytic B-Reps; unknown meshes
+// still use sewing and retain their tessellated curved surfaces.
+// Embind instances created for a run are released by _occtDrop().
 // Kernel hosting: jsDelivr caps files at 50 MB → the 65.8 MB wasm is
 // self-hosted on nasscad.com/occt/ (loader + wasm, same directory).
 const _OCCT_CDN='https://nasscad.com/occt/';
@@ -947,7 +998,7 @@ function _occtLoad(){
       const wasmBinary=await _occtWasmBinary();
       _occtWasmCache=wasmBinary;
       showSpinner('OCCT kernel','Compiling WASM…');
-      await new Promise(r=>setTimeout(r,30));
+      await (typeof _spinnerPainted==='function'?_spinnerPainted():new Promise(r=>setTimeout(r,30)));   // [04/11] cf. plus bas
       const oc=await _occtGetFactory()({wasmBinary});
       nasLog('OCCT',`Kernel ready — ${((performance.now()-t0)/1000).toFixed(1)}s`);
       _occt=oc;return oc;
@@ -1039,6 +1090,265 @@ function _occtVolume(oc, shape){
     const m=g.Mass(); _occtDrop(g); return m;
   }catch(_){ return NaN; }
 }
+// Rebuild only shapes for which the original analytic surfaces are known. The
+// mesh remains the independent reference: a changed primitive or an old CSG
+// snapshot is rejected by the bounds/volume checks below, then uses sewing.
+function _qfExactShape(oc,obj,pos,meshBox,diag){
+  const made=[], meta={sagitta:0,leaves:0};
+  const baseBoxes=new Map();
+  const hold=x=>{made.push(x);return x;};
+  const fail=why=>{_occtDrop(...made.reverse());nasLog('DBG','OCCT exact B-Rep unavailable: '+why);return null;};
+  const allowed=new Set(['cube','cylinder','cone','sphere','halfsphere','tube']);
+  const eq=(a,b)=>Math.abs(a-b)<=Math.max(1e-5,Math.max(Math.abs(a),Math.abs(b))*1e-5);
+  const segs=(type,r)=>{
+    try{
+      const cfg=_getSEGCSG(),raw=type==='sphere'?cfg.sphere[0]:cfg[type];
+      const n=(type==='cylinder'||type==='cone')?_csgSegFor(r,raw):raw;
+      return Math.max(8,Number.isFinite(n)?n:32);
+    }catch(_){return 32;}
+  };
+  const rigid=(M)=>{
+    const e=M.elements, dot=(a,b)=>e[a]*e[b]+e[a+1]*e[b+1]+e[a+2]*e[b+2];
+    if(![0,1,2,4,5,6,8,9,10,12,13,14].every(i=>Number.isFinite(e[i]))) return false;
+    if([0,4,8].some(i=>Math.abs(dot(i,i)-1)>1e-5)) return false;
+    if(Math.abs(dot(0,4))+Math.abs(dot(0,8))+Math.abs(dot(4,8))>3e-5) return false;
+    return new THREE.Matrix4().copy(M).determinant()>0;
+  };
+  // An affine parent may stretch an analytic leaf. Absorb its three column
+  // lengths into the leaf dimensions before building the boolean, then place
+  // the resulting shape with a genuinely rigid OCCT transform. A rotated leaf
+  // under anisotropic parent scale has shear and cannot use this path.
+  // [06/11] Miroir (déterminant < 0) : M = M'·F, F : x → −x. Les six primitives
+  // couvertes sont symétriques par rapport à leur plan YZ local passant par leur
+  // centre : F appliqué à la primitive, c'est la même primitive au centre x opposé.
+  // On renvoie donc M' (colonne X opposée, déterminant > 0) et mirror ; primitive()
+  // construit au centre −x. Aucun miroir côté OCCT, orientation des faces intacte.
+  // Vaut aussi pour un retournement vertical (sy < 0) : M' contient alors le demi-tour.
+  const leafPose=(M0)=>{
+    if(![0,1,2,4,5,6,8,9,10,12,13,14].every(i=>Number.isFinite(M0.elements[i])))
+      throw new Error('invalid parent transform');
+    const det=M0.determinant();
+    if(!Number.isFinite(det)||Math.abs(det)<1e-12) throw new Error('degenerate parent transform');
+    const mirror=det<0, M=mirror?M0.clone():M0;
+    if(mirror) for(let j=0;j<3;j++) M.elements[j]=-M.elements[j];
+    const e=M.elements, dot=(a,b)=>e[a]*e[b]+e[a+1]*e[b+1]+e[a+2]*e[b+2];
+    const f=[0,4,8].map(i=>Math.sqrt(dot(i,i)));
+    if(f.some(v=>!Number.isFinite(v)||v<=1e-12)) throw new Error('degenerate parent scale');
+    if(Math.abs(dot(0,4)/(f[0]*f[1]))>1e-5||
+       Math.abs(dot(0,8)/(f[0]*f[2]))>1e-5||
+       Math.abs(dot(4,8)/(f[1]*f[2]))>1e-5)
+      throw new Error('parent scale shears primitive axes; mesh fallback');
+    const pose=M.clone(),p=pose.elements;
+    for(let k=0;k<3;k++) for(let j=0;j<3;j++) p[k*4+j]/=f[k];
+    if(!rigid(pose)) throw new Error('non-rigid parent transform requires mesh fallback');
+    return {pose,f,mirror};
+  };
+  const tubeRatio=geo=>{
+    const a=geo.attributes.position,b=geo.boundingBox;
+    const cx=(b.min.x+b.max.x)/2,cz=(b.min.z+b.max.z)/2;
+    let lo=Infinity,hi=0;
+    for(let i=0;i<a.count;i++){
+      const r=Math.hypot(a.getX(i)-cx,a.getZ(i)-cz);
+      if(r>1e-9){lo=Math.min(lo,r);hi=Math.max(hi,r);}
+    }
+    return hi>0&&lo<hi?lo/hi:NaN;
+  };
+  const baseBox=type=>{
+    if(!allowed.has(type)) throw new Error('unsupported leaf '+(type||'?'));
+    if(baseBoxes.has(type)) return baseBoxes.get(type);
+    // Use the same geometry factory and primitive size as the CSG snapshots.
+    const g=makeGeo(type,PS,_getSEGCSG());
+    try{
+      g.computeBoundingBox();
+      const b=g.boundingBox,box={w:b.max.x-b.min.x,h:b.max.y-b.min.y,d:b.max.z-b.min.z,
+        cx:(b.max.x+b.min.x)/2,cy:(b.max.y+b.min.y)/2,cz:(b.max.z+b.min.z)/2};
+      if(type==='tube') box.tubeRatio=tubeRatio(g);
+      baseBoxes.set(type,box);
+      return box;
+    }finally{g.dispose();}
+  };
+  const moved=(shape,M)=>{
+    if(!rigid(M)) throw new Error('parent transform has scale, shear or reflection');
+    const e=M.elements, tr=hold(new oc.gp_Trsf_1());
+    tr.SetValues(e[0],e[4],e[8],e[12],e[1],e[5],e[9],e[13],e[2],e[6],e[10],e[14]);
+    const op=hold(new oc.BRepBuilderAPI_Transform_2(shape,tr,true));
+    return hold(op.Shape());
+  };
+  const checkedShape=builder=>{
+    hold(builder);
+    const shape=hold(builder.Shape());
+    if(!shape||shape.IsNull()) throw new Error('analytic primitive is empty');
+    return shape;
+  };
+  const combine=(a,b,op)=>{
+    const B=hold(new (op==='union'?oc.BRepAlgoAPI_Fuse_3:op==='subtract'?oc.BRepAlgoAPI_Cut_3:oc.BRepAlgoAPI_Common_3)(a,b));
+    B.Build();
+    if(!B.IsDone()) throw new Error(op+' failed');
+    const shape=hold(B.Shape());
+    if(shape.IsNull()) throw new Error(op+' produced an empty shape');
+    return shape;
+  };
+  const fuse=list=>list.slice(1).reduce((a,b)=>combine(a,b,'union'),list[0]);
+  const primitive=(c,box,M)=>{
+    if(!allowed.has(c.type)) throw new Error('unsupported leaf '+(c.type||'?'));
+    if(c.genType||c._csgGeo) throw new Error('custom geometry in '+c.type);
+    if(!c.s||c.s.some(v=>!Number.isFinite(v)||Math.abs(v)<=1e-12)) throw new Error('invalid primitive scale');
+    // une échelle propre négative (primitive retournée) passe dans la matrice : même
+    // application, M·diag(signes)·diag(|s|) ; leafPose traite le miroir qui en résulte
+    const sg=c.s.map(v=>v<0?-1:1);
+    const Ms=sg.some(v=>v<0)?M.clone().multiply(new THREE.Matrix4().makeScale(sg[0],sg[1],sg[2])):M;
+    const {pose,f,mirror}=leafPose(Ms),s=c.s.map((v,i)=>Math.abs(v)*f[i]);
+    const W=box.w*s[0], H=box.h*s[1], D=box.d*s[2];
+    if(![W,H,D].every(v=>Number.isFinite(v)&&v>1e-6)) throw new Error('degenerate primitive');
+    const round=c.type!=='cube', sphereLike=c.type==='sphere'||c.type==='halfsphere';
+    // [06/11] ellipse (W ≠ D) ou ellipsoïde : affinité exacte sur la primitive circulaire
+    const kz=round?D/W:1, ky=sphereLike?(c.type==='sphere'?H/W:2*H/W):1;
+    const affine=round&&(!eq(kz,1)||!eq(ky,1));
+    const x=(mirror?-1:1)*box.cx*s[0], y=box.cy*s[1], z=box.cz*s[2];
+    const P=(px,py,pz)=>hold(new oc.gp_Pnt_3(px,py,pz));
+    const axis=(px,py,pz)=>hold(new oc.gp_Ax2_3(P(px,py,pz),hold(new oc.gp_Dir_4(0,1,0))));
+    const bore=()=>{
+      const ratio=c.tubeRo>0&&c.tubeRi!=null?c.tubeRi/c.tubeRo:box.tubeRatio;
+      if(!(ratio>0&&ratio<1)) throw new Error('invalid tube bore');
+      return ratio;
+    };
+    let shape;
+    if(affine){
+      // [06/11] Ellipse / ellipsoïde (échelles différentes sur les axes du cercle) :
+      // la primitive circulaire de rayon W/2, construite à l'origine, puis l'affinité
+      // exacte diag(1, ky, kz) + translation au centre (BRepBuilderAPI_GTransform ;
+      // OCCT passe les surfaces en B-spline, le congé les accepte). Cylindre elliptique
+      // R2 : ~0,25 s et des bords arrondis, au lieu de 256 facettes et des bords vifs.
+      const R0=W/2;
+      let circ;
+      switch(c.type){
+        case 'cylinder': circ=checkedShape(new oc.BRepPrimAPI_MakeCylinder_3(axis(0,-H/2,0),R0,H)); break;
+        case 'cone': circ=checkedShape(new oc.BRepPrimAPI_MakeCone_3(axis(0,-H/2,0),R0,0,H)); break;
+        case 'sphere': circ=checkedShape(new oc.BRepPrimAPI_MakeSphere_5(P(0,0,0),R0)); break;
+        case 'halfsphere': circ=checkedShape(new oc.BRepPrimAPI_MakeSphere_11(axis(0,0,0),R0,0,Math.PI/2)); break;
+        case 'tube':{
+          const A=axis(0,-H/2,0), ratio=bore();
+          circ=combine(checkedShape(new oc.BRepPrimAPI_MakeCylinder_3(A,R0,H)),checkedShape(new oc.BRepPrimAPI_MakeCylinder_3(A,R0*ratio,H)),'subtract');
+          break;
+        }
+      }
+      const gt=hold(new oc.gp_GTrsf_1()), A3=[[1,0,0,x],[0,ky,0,c.type==='halfsphere'?y-H/2:y],[0,0,kz,z]];
+      for(let i=0;i<3;i++) for(let j=0;j<4;j++) gt.SetValue(i+1,j+1,A3[i][j]);
+      const op=hold(new oc.BRepBuilderAPI_GTransform_2(circ,gt,true));
+      shape=hold(op.Shape());
+      if(!shape||shape.IsNull()) throw new Error('elliptic '+c.type+': affinity failed');
+    }else switch(c.type){
+      case 'cube':
+        shape=checkedShape(new oc.BRepPrimAPI_MakeBox_2(P(x-W/2,y-H/2,z-D/2),W,H,D)); break;
+      case 'cylinder':
+        shape=checkedShape(new oc.BRepPrimAPI_MakeCylinder_3(axis(x,y-H/2,z),W/2,H)); break;
+      case 'cone':
+        shape=checkedShape(new oc.BRepPrimAPI_MakeCone_3(axis(x,y-H/2,z),W/2,0,H)); break;
+      case 'sphere':
+        shape=checkedShape(new oc.BRepPrimAPI_MakeSphere_5(P(x,y,z),W/2)); break;
+      case 'halfsphere':
+        shape=checkedShape(new oc.BRepPrimAPI_MakeSphere_11(axis(x,y-H/2,z),W/2,0,Math.PI/2)); break;
+      case 'tube':{
+        const ratio=bore();
+        const A=axis(x,y-H/2,z);
+        const outer=checkedShape(new oc.BRepPrimAPI_MakeCylinder_3(A,W/2,H));
+        const inner=checkedShape(new oc.BRepPrimAPI_MakeCylinder_3(A,W*ratio/2,H));
+        shape=combine(outer,inner,'subtract');
+        break;
+      }
+    }
+    if(round){
+      const r=Math.max(W,D)/2,N=segs(c.type,r);
+      meta.sagitta=Math.max(meta.sagitta,r*(1-Math.cos(Math.PI/N)));
+    }
+    meta.leaves++;
+    return moved(shape,pose);
+  };
+  const tree=(node,P)=>{
+    const active=_csgActive(node);
+    if(!active.act.length) throw new Error('construction group has no active operand');
+    const children=active.act.map(c=>{
+      if(c._csgTree) return tree(c._csgTree,_m4Mul(P,_csgSubM(c)));
+      const r=c.r||[0,0,0],p=c.p||[0,0,0],s=c.s||[1,1,1];
+      const R=new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(r[0],r[1],r[2]));
+      R.setPosition(p[0],p[1],p[2]);
+      return primitive(Object.assign({},c,{s}),baseBox(c.type),_m4Mul(P,R)||R);
+    });
+    if(children.length===1) return children[0];
+    if(active.op==='union') return fuse(children);
+    if(active.op==='intersect') return children.slice(1).reduce((a,b)=>combine(a,b,'intersect'),children[0]);
+    if(active.op!=='subtract') throw new Error('unsupported CSG operation '+active.op);
+    const solid=active.mix?children.filter((_,i)=>!active.act[i].isHole):children.slice(0,1);
+    const holes=active.mix?children.filter((_,i)=>active.act[i].isHole):children.slice(1);
+    if(!solid.length) throw new Error('construction group has no solid operand');
+    return holes.length?combine(fuse(solid),fuse(holes),'subtract'):fuse(solid);
+  };
+  try{
+    let shape;
+    if(obj.type==='csg'){
+      const node=typeof _csgTree!=='undefined'&&_csgTree.get(obj.id);
+      if(!node) return fail('CSG has no construction tree');
+      const P=_csgRootP(obj,node);
+      shape=tree(node,P);
+    }else{
+      obj.mesh.geometry.computeBoundingBox();
+      const b=obj.mesh.geometry.boundingBox,s=obj.mesh.scale;
+      const spec={type:obj.type,s:[s.x,s.y,s.z],tubeRo:obj.tubeRo,tubeRi:obj.tubeRi,genType:obj.genType};
+      const box={w:b.max.x-b.min.x,h:b.max.y-b.min.y,d:b.max.z-b.min.z,
+        cx:(b.max.x+b.min.x)/2,cy:(b.max.y+b.min.y)/2,cz:(b.max.z+b.min.z)/2};
+      if(obj.type==='tube') box.tubeRatio=tubeRatio(obj.mesh.geometry);
+      const t=new THREE.Vector3(),q=new THREE.Quaternion(),scale=new THREE.Vector3();
+      obj.mesh.matrixWorld.decompose(t,q,scale);
+      // [06/11] l'échelle de la décomposition, pas mesh.scale : three.js y met le signe
+      // d'un miroir, et c'est elle qui va avec q (M·diag(s) = matrixWorld)
+      spec.s=[scale.x,scale.y,scale.z];
+      const M=new THREE.Matrix4().compose(t,q,new THREE.Vector3(1,1,1));
+      shape=primitive(spec,box,M);
+    }
+    if(_occtIsValid(oc,shape)===false) return fail('analytic B-Rep is invalid');
+    const bnd=hold(new oc.Bnd_Box_1());
+    // [06/11] AddOptimal : la boîte exacte des faces bornées. Add (sans triangulation)
+    // prend les pôles des surfaces B-spline ENTIÈRES : après une affinité (ellipse), le
+    // cylindre d'un trou dépassant de la pièce gonflait la boîte de 5 mm et faisait
+    // refuser un B-Rep pourtant juste.
+    if(typeof oc.BRepBndLib.AddOptimal==='function') oc.BRepBndLib.AddOptimal(shape,bnd,false,false);
+    else oc.BRepBndLib.Add(shape,bnd,false);
+    const lo=hold(bnd.CornerMin()),hi=hold(bnd.CornerMax());
+    const maxErr=Math.max(0.05,diag*0.005);
+    const actual=[lo.X(),lo.Y(),lo.Z(),hi.X(),hi.Y(),hi.Z()];
+    const expected=[meshBox.min.x,meshBox.min.y,meshBox.min.z,meshBox.max.x,meshBox.max.y,meshBox.max.z];
+    const err=Math.max(...actual.map((v,i)=>Math.abs(v-expected[i])));
+    if(!Number.isFinite(err)||err>maxErr) return fail('bounds differ by '+err.toFixed(3)+' mm (limit '+maxErr.toFixed(3)+')');
+    const origin=meshBox.getCenter(new THREE.Vector3()),x=origin.x,y=origin.y,z=origin.z;
+    let sum=0;
+    for(let i=0;i<pos.length;i+=9){
+      const ax=pos[i]-x,ay=pos[i+1]-y,az=pos[i+2]-z;
+      const bx=pos[i+3]-x,by=pos[i+4]-y,bz=pos[i+5]-z;
+      const cx=pos[i+6]-x,cy=pos[i+7]-y,cz=pos[i+8]-z;
+      sum+=ax*(by*cz-bz*cy)-ay*(bx*cz-bz*cx)+az*(bx*cy-by*cx);
+    }
+    const meshVol=Math.abs(sum/6),exactVol=Math.abs(_occtVolume(oc,shape));
+    const volErr=Math.abs(exactVol-meshVol)/Math.max(exactVol,1e-9);
+    if(!Number.isFinite(volErr)||meshVol<1e-8||volErr>0.03)
+      return fail('volume differs by '+(100*volErr).toFixed(2)+'% (limit 3%)');
+    for(const ch of _qfChains){
+      if(!ch.closed||!ch.pts||ch.pts.length<12) continue;
+      const n=ch.pts.length,center={x:0,y:0,z:0};
+      for(const p of ch.pts){center.x+=p.x/n;center.y+=p.y/n;center.z+=p.z/n;}
+      let minR=Infinity,maxR=0,sumR=0;
+      for(const p of ch.pts){const r=Math.hypot(p.x-center.x,p.y-center.y,p.z-center.z);
+        minR=Math.min(minR,r);maxR=Math.max(maxR,r);sumR+=r;}
+      const r=sumR/n;
+      if(r>0&&maxR-minR<=Math.max(0.02,r*0.02))
+        meta.sagitta=Math.max(meta.sagitta,r*(1-Math.cos(Math.PI/n)));
+    }
+    nasLog('OCCT','Exact B-Rep: '+meta.leaves+' analytic primitive(s), bounds '+err.toFixed(3)+' mm, volume '+(100*volErr).toFixed(2)+'%');
+    return {shape,keep:made,sagitta:meta.sagitta};
+  }catch(e){
+    if(_occtIsFatal(e&&e.message||e)){_occtDrop(...made.reverse());throw e;}
+    return fail(e&&e.message||String(e));
+  }
+}
 // [FIX 04/09] Le check BRepCheck_Analyzer ajouté le 25/07 n'a JAMAIS tourné :
 // dans ce binding la méthode s'appelle IsValid_1(shape)/IsValid_2(), pas
 // IsValid(). Le try/catch best-effort avalait silencieusement le TypeError, donc
@@ -1055,8 +1365,8 @@ function _occtIsValid(oc, shape){
 }
 // ══ QF v5 — noyau B-Rep multi-passes (congés / chanfreins OCCT) ═════════════
 // Code pur noyau : aucune dépendance DOM/THREE — validé tel quel sous Node avec
-// le même opencascade.wasm que NASSCAD (pipeline triangles → sewing → unify
-// identique), sur plaque, bloc en L, marche, poche, plaque à coins facettés.
+// le même opencascade.wasm que NASSCAD, sur B-Rep exact ou assemblé depuis les
+// triangles, sur plaque, bloc en L, marche, poche, plaque à coins facettés.
 //
 // Descripteurs de finition ("pinceau") :
 //   congé   {kind:'fillet',  law:'const'|'var', R, R2}
@@ -1661,9 +1971,194 @@ function _qfBuildPlan(selectedOnly, sel, mainFin, cornerFin, cMode, tol){
   return passes;
 }
 
-async function _occtFilletAll(selectedOnly){
+// The preview uses the same validated mesh as Apply. Nothing in this object is
+// registered with the scene, undo stack or geometry pool until Apply is pressed.
+function _qfPreviewKey(selectedOnly){
+  const fin=_qfCurFinish();
+  const picks=selectedOnly?_qfCollectSelection(fin).map(s=>[s.idx,s.fin,s.refN,s.r1Pt]):null;
+  return JSON.stringify([!!selectedOnly,fin,_qfCorner,_qfSegs,picks]);
+}
+function _qfSameSourcePose(obj,elements){
+  if(!obj?.mesh||!elements)return false;
+  obj.mesh.updateMatrixWorld(true);
+  return elements.every((v,i)=>obj.mesh.matrixWorld.elements[i]===v);
+}
+function _qfPreviewClose(){
+  const view=_qfPreviewView;
+  const wasOpen=!!_qfPreviewData;
+  _qfPreviewView=null;
+  if(view){
+    view.events.abort();
+    view.mesh.material.dispose();
+    view.renderer.dispose();
+  }
+  const data=_qfPreviewData;
+  _qfPreviewData=null;
+  if(data) data.rGeo.dispose();
+  const modal=document.getElementById('qf-preview-modal');
+  if(modal){modal.classList.remove('open');modal.setAttribute('aria-hidden','true');}
+  const apply=document.getElementById('qf-preview-apply');
+  if(apply) apply.disabled=true;
+  if(wasOpen&&_qfActive) _qfSetStatus('Preview closed — original object unchanged','var(--accent)');
+}
+function _qfPreviewOpen(data){
+  const modal=document.getElementById('qf-preview-modal');
+  const canvas=document.getElementById('qf-preview-canvas');
+  if(!modal||!canvas) throw new Error('Preview window is unavailable');
+  _qfPreviewData=data;
+  const title=document.getElementById('qf-preview-title');
+  if(title) title.textContent=(data.opName==='chamfer'?'Chamfer':data.opName==='fillet'?'Fillet':'Finish')+' preview · OCCT';
+  const summary=document.getElementById('qf-preview-summary');
+  if(summary){
+    const scaled=data.planReport.filter(r=>r.n&&(r.scale<0.999||r.dropped));
+    const applied=scaled.map(r=>r.appliedLabels.join(' + ')+(r.dropped?` · ${r.dropped} edge(s) left sharp`:''));
+    summary.textContent=`${data.opLbl} · ${data.nEdges} edge(s) · ${data.outTris} triangles · ${(data.buildMs/1000).toFixed(1)} s`
+      +(applied.length?` · Adjusted by OCCT: ${applied.join('; ')}`:'')
+      +' · Drag to orbit, scroll to zoom. The original object is unchanged.';
+  }
+  modal.classList.add('open');modal.setAttribute('aria-hidden','false');
+  const apply=document.getElementById('qf-preview-apply');
+  if(apply) apply.disabled=false;
+  const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));
+  renderer.setClearColor(0x111827,1);
+  const previewScene=new THREE.Scene();
+  previewScene.add(new THREE.HemisphereLight(0xffffff,0x43506a,1.1));
+  const light=new THREE.DirectionalLight(0xffffff,0.9);
+  light.position.set(1,2,3);previewScene.add(light);
+  const fill=new THREE.DirectionalLight(0x87bbff,0.45);
+  fill.position.set(-2,0.5,-1);previewScene.add(fill);
+  const material=new THREE.MeshPhongMaterial({color:data.color,shininess:8,specular:0x1a1a1a,side:THREE.DoubleSide});
+  const mesh=new THREE.Mesh(data.rGeo,material);previewScene.add(mesh);
+  data.rGeo.computeBoundingBox();
+  const box=data.rGeo.boundingBox;
+  const target=box.getCenter(new THREE.Vector3());
+  const radius=Math.max(0.1,box.getSize(new THREE.Vector3()).length()*0.5);
+  const camera=new THREE.PerspectiveCamera(35,1,Math.max(0.001,radius/1000),radius*1000);
+  let yaw=0.65,pitch=0.4,distance=radius*3.8;
+  const render=()=>{
+    const width=Math.max(1,canvas.clientWidth||600),height=Math.max(1,canvas.clientHeight||380);
+    renderer.setSize(width,height,false);camera.aspect=width/height;camera.updateProjectionMatrix();
+    const minDistance=radius/Math.tan(Math.PI*35/360)*Math.max(1,1/camera.aspect)*1.15;
+    distance=Math.max(distance,minDistance);
+    const c=Math.cos(pitch);
+    camera.position.set(target.x+distance*c*Math.sin(yaw),target.y+distance*Math.sin(pitch),target.z+distance*c*Math.cos(yaw));
+    camera.lookAt(target);renderer.render(previewScene,camera);
+  };
+  const events=new AbortController();
+  let pointer=null;
+  canvas.addEventListener('pointerdown',e=>{pointer={id:e.pointerId,x:e.clientX,y:e.clientY};canvas.setPointerCapture(e.pointerId);},{signal:events.signal});
+  canvas.addEventListener('pointermove',e=>{
+    if(!pointer||e.pointerId!==pointer.id)return;
+    yaw-=(e.clientX-pointer.x)*0.008;
+    pitch=Math.max(-1.4,Math.min(1.4,pitch+(e.clientY-pointer.y)*0.008));
+    pointer.x=e.clientX;pointer.y=e.clientY;render();
+  },{signal:events.signal});
+  canvas.addEventListener('pointerup',e=>{if(pointer&&e.pointerId===pointer.id)pointer=null;},{signal:events.signal});
+  canvas.addEventListener('pointercancel',()=>{pointer=null;},{signal:events.signal});
+  canvas.addEventListener('wheel',e=>{e.preventDefault();distance*=Math.exp(e.deltaY*0.001);distance=Math.min(distance,radius*100);render();},{passive:false,signal:events.signal});
+  window.addEventListener('resize',render,{signal:events.signal});
+  _qfPreviewView={renderer,mesh,events};
+  render();modal.focus();
+  _qfSetStatus('Preview ready — inspect it, then Apply or Back','var(--success)');
+}
+async function _qfPreview(selectedOnly){
+  if(_qfBusy)return;
+  _qfPreviewClose();
+  await _occtFilletAll(selectedOnly,true);
+}
+function _qfPreviewApply(){
+  const data=_qfPreviewData;
+  if(!data||_qfBusy)return;
+  if(!_qfActive||_qfSrcObj!==data.obj||!objs.includes(data.obj)
+      ||data.obj.mesh.geometry!==data.sourceGeometry||!_qfSameSourcePose(data.obj,data.sourceMatrix)
+      ||_qfPreviewKey(data.selectedOnly)!==data.key){
+    _qfPreviewClose();
+    _qfSetStatus('Preview is out of date — please preview again','var(--warn)');
+    return;
+  }
+  _qfPreviewData=null; // transfer geometry ownership to the scene, not Close
+  _qfPreviewClose();
+  try{_qfCommitResult(data);}
+  catch(e){
+    if(!objs.some(o=>o.mesh?.geometry===data.rGeo)
+        &&!scene.children.some(child=>child.geometry===data.rGeo)) data.rGeo.dispose();
+    _qfSetStatus('⚠ '+(e&&e.message||e),'var(--danger)');
+    nasLog('ERROR','OCCT apply preview: '+(e&&e.message||e));
+  }
+}
+function _qfCommitResult(d){
+  const {obj,rGeo,cg,opName,opLbl,planReport,selectedOnly,sel,mainFin,nEdges,nTris,outTris,defl,buildMs,tSew,tUnify,tFillet,tMesh,exactSource}=d;
+  if(!objs.includes(obj)||obj.mesh.geometry!==d.sourceGeometry||!_qfSameSourcePose(obj,d.sourceMatrix))
+    throw new Error('Source object changed — preview again');
+  // A fully opaque result must use the opaque render pass. Otherwise it can be
+  // sorted after translucent Hole tools and cover their visible threaded tips.
+  const mat=new THREE.MeshPhongMaterial({color:d.color,shininess:8,specular:0x1a1a1a,transparent:false,opacity:1,side:THREE.DoubleSide});
+  const rMesh=new THREE.Mesh(rGeo,mat);
+  rMesh.position.set(cg.x,cg.y,cg.z);rMesh.castShadow=true;
+  const nextId=objCnt+1;
+  const sMin=Math.min(1,...planReport.filter(r=>r.n).map(r=>r.scale));
+  let suffix='';
+  if(sMin<0.999){
+    const one=planReport.filter(r=>r.n);
+    const f=(one.length===1&&one[0].finishes.length===1)?(selectedOnly?sel[0].fin:mainFin):null;
+    suffix=(f&&f.kind==='fillet'&&f.law!=='var')?('_R'+(f.R*sMin).toFixed(2))
+          :(f&&f.kind==='chamfer'&&f.type==='sym')?('_C'+(f.d*sMin).toFixed(2))
+          :('_x'+sMin.toFixed(2));
+  }
+  const kinds=new Set(planReport.filter(r=>r.n&&r.applied).map(r=>r.kind));
+  const base=kinds.size>1?'Finish':kinds.has('chamfer')?'Chamfer':'Fillet';
+  const ro={id:nextId,name:'OCCT_'+base+'_'+nextId+suffix,type:'csg',mesh:rMesh,isHole:false,color:d.color,isOcctResult:true,isManifold:true,
+            occtFinish:{label:opLbl,passes:planReport.filter(r=>r.n).map(r=>({label:r.label,kind:r.kind,finishes:r.finishes,edges:r.applied,scale:+r.scale.toFixed(3)}))}};
+  try{
+    if(GeometryPool.initialized){ro._poolSlot=GeometryPool.geoStore(rGeo);updPoolStats();}
+    undoPush(opName==='chamfer'?'chamfer':'fillet');
+  }catch(e){
+    if(ro._poolSlot>=0) GeometryPool.free(ro._poolSlot);
+    mat.dispose();
+    throw e;
+  }
+  const oldObjs=objs,oldSelection=selObjs,oldCount=objCnt;
+  try{
+    scene.add(rMesh);
+    scene.remove(obj.mesh);
+    objs=objs.filter(x=>x!==obj);
+    objs.push(ro);selObjs=[ro];objCnt=nextId;
+    updProps();updOList();updStats();
+    const fmtMs=ms=>ms<1000?Math.round(ms)+'ms':(ms/1000).toFixed(1)+'s';
+    const applied=[...new Set(planReport.filter(r=>r.n).flatMap(r=>r.appliedLabels))].join(' + ');
+    nasLog('OCCT',`✓ ${opName} ${opLbl} — ${nEdges} edge(s) in ${planReport.filter(r=>r.n).length} B-Rep pass(es)`
+      +(sMin<0.999?` — applied ${applied} (×${sMin.toFixed(2)}, largest feasible)`:'')
+      +` — ${nTris}→${outTris} tris, defl=${defl.toFixed(3)} — ⏱ ${fmtMs(buildMs)}`);
+    nasLog('DBG',exactSource
+      ?`  detail: exact source ${fmtMs(tSew)} · ${opName} ${fmtMs(tFillet)} · meshing ${fmtMs(tMesh)}`
+      :`  detail: sewing ${fmtMs(tSew)} · unify ${fmtMs(tUnify)} · ${opName} ${fmtMs(tFillet)} · meshing ${fmtMs(tMesh)}`);
+    _qfExit();
+  }catch(e){
+    scene.remove(rMesh);
+    if(!obj.mesh.parent)scene.add(obj.mesh);
+    objs=oldObjs;selObjs=oldSelection;objCnt=oldCount;
+    if(ro._poolSlot>=0)GeometryPool.free(ro._poolSlot);
+    mat.dispose();
+    try{updProps();updOList();updStats();}catch(_uiError){}
+    throw e;
+  }
+  // A CSG union can have several materials. Dispose only after the new
+  // selectable object is fully committed so cleanup cannot strand its mesh.
+  try{
+    obj.mesh.geometry.dispose();
+    _matAll(obj.mesh.material).forEach(m=>m.dispose());
+  }catch(e){nasLog('WARN','OCCT source cleanup: '+(e&&e.message||e));}
+}
+
+async function _occtFilletAll(selectedOnly,previewOnly=false){
+  if(_qfBusy)return;
+  _qfBusy=true;
+  try{
   const obj=_qfSrcObj;
   if(!obj){_qfSetStatus('⚠ Select an object first','var(--danger)');return;}
+  const sourceGeometry=obj.mesh.geometry;
+  const previewKey=previewOnly?_qfPreviewKey(selectedOnly):null;
   const mainFin=_qfCurFinish();
   const cMode=_qfCorner.mode;
   const cornerFin=_qfCornerFinish();
@@ -1696,7 +2191,7 @@ async function _occtFilletAll(selectedOnly){
       +`fail cleanly, or (more insidiously) appear to succeed with an `
       +`invisible gap in the mesh.\n\n`
       +`Better: go back to the original object (before any fillet) and do it in `
-      +`ONE pass — Quick Fillet v5 chains several finishes on the B-Rep itself `
+      +`ONE pass — this tool chains several finishes on the B-Rep itself `
       +`(＋ Group for several radii / fillet + chamfer, Corners for rounded or `
       +`bevelled corners).\n\n`
       +`Continue anyway on this already-filleted object?`);
@@ -1705,6 +2200,7 @@ async function _occtFilletAll(selectedOnly){
   }
   // World-space non-indexed geometry — same transform pattern as _qfScanChains
   obj.mesh.updateMatrixWorld(true);
+  const sourceMatrix=Array.from(obj.mesh.matrixWorld.elements);
   const _qfRebuilt2=_qfCanRebuild(obj);
   let geo=_qfRebuilt2?makeGeoCSG(obj):obj.mesh.geometry.clone();
   {
@@ -1719,11 +2215,6 @@ async function _occtFilletAll(selectedOnly){
   const pos=geo.attributes.position.array,nTris=(pos.length/9)|0;
   const bb=new THREE.Box3().setFromBufferAttribute(new THREE.BufferAttribute(pos,3));
   const diag=bb.getSize(new THREE.Vector3()).length();
-  if(nTris>_OCCT_MAX_TRIS){
-    _qfSetStatus(`⚠ ${nTris} triangles > ${_OCCT_MAX_TRIS} limit`,'var(--danger)');
-    nasLog('WARN',`OCCT: ${nTris} tris exceeds limit ${_OCCT_MAX_TRIS}`);
-    geo.dispose();return;
-  }
   let oc;
   try{oc=await _occtLoad();}
   catch(e){
@@ -1731,56 +2222,70 @@ async function _occtFilletAll(selectedOnly){
     _qfSetStatus('⚠ Kernel unavailable — '+(e&&e.message||e),'var(--danger)');
     nasLog('WARN','OCCT load: '+(e&&e.message||e));return;
   }
-  // [FIX 25/07] Guards tous passés (obj/edges/tris/kernel) → même politique que doCSG :
-  // push undo une fois qu'on sait qu'on tente réellement l'opération, pas avant (évite un
-  // slot vide sur un early-return). Sans ça, _occtFilletAll ne poussait JAMAIS d'undo :
-  // Ctrl+Z après un fillet sautait par-dessus et annulait l'opération PRÉCÉDENTE à la place
-  // (ex: le CSG Union) — cf. logs 06:31:16 "undo [CSG]" déclenché juste après un fillet.
-  undoPush(opName==='chamfer'?'chamfer':'fillet');
-  showSpinner('OCCT '+(opName==='fillet'?'Fillet':opName==='chamfer'?'Chamfer':'Finish'),`${nTris} tris → B-Rep — ${selectedOnly?sel.length+' picked edge(s)':'all sharp edges'} · ${opLbl}`);
-  await new Promise(r=>setTimeout(r,30)); // let the spinner paint (OCCT runs sync on main thread)
+  if(!_qfActive||_qfSrcObj!==obj||!objs.includes(obj)||obj.mesh.geometry!==sourceGeometry
+      ||!_qfSameSourcePose(obj,sourceMatrix)){geo.dispose();return;}
+  showSpinner('OCCT '+(previewOnly?'Preview ':'' )+(opName==='fillet'?'Fillet':opName==='chamfer'?'Chamfer':'Finish'),`${nTris} source triangles — ${selectedOnly?sel.length+' picked edge(s)':'all sharp edges'} · ${opLbl}`);
+  // [04/11 — Nass : « quand on fait quickfillet, le chrono n'avance pas »] OCCT calcule d'un
+  // bloc sur le thread principal : rien n'y bouge jusqu'au résultat. La barre et le chrono
+  // sont désormais animés par le compositeur (cf. #csg-spinner-elapsed, NASSCAD_V4_7_0.htm)
+  // et avancent pendant tout le calcul — pourvu que le spinner soit PEINT avant qu'il
+  // commence : _spinnerPainted attend la frame (un setTimeout(30) ne la garantissait pas).
+  await (typeof _spinnerPainted==='function'?_spinnerPainted():new Promise(r=>setTimeout(r,30)));
   const t0=performance.now();
   const _keep=[];                       // instances embind vivantes jusqu'au finally
   try{
-    // 1. triangles → wires → planar faces → sewing (tolerance welds borders)
-    //    [FIX 04/09] chaque gp_Pnt / MakePolygon / MakeFace / Face est libéré dès
-    //    qu'il est copié dans le sewing — 4 objets embind par triangle, soit
-    //    200 000 fuites par passe à la limite de 50 000 triangles.
-    const sew=new oc.BRepBuilderAPI_Sewing(1e-4,true,true,true,false);
-    _keep.push(sew);
-    for(let i=0;i<pos.length;i+=9){
-      const q0=new oc.gp_Pnt_3(pos[i],pos[i+1],pos[i+2]);
-      const q1=new oc.gp_Pnt_3(pos[i+3],pos[i+4],pos[i+5]);
-      const q2=new oc.gp_Pnt_3(pos[i+6],pos[i+7],pos[i+8]);
-      const poly=new oc.BRepBuilderAPI_MakePolygon_3(q0,q1,q2,true);
-      if(poly.IsDone()){
-        const mf=new oc.BRepBuilderAPI_MakeFace_15(poly.Wire(),true);
-        const fc=mf.Face();
-        sew.Add(fc);                    // le sewing en garde sa propre copie
-        _occtDrop(fc,mf);
+    // Prefer a true analytic B-Rep for known primitives and construction trees.
+    // A bounds/volume mismatch rejects it before any fillet is attempted.
+    const exact=_qfExactShape(oc,obj,pos,bb,diag);
+    let unified,tSew,tUnify;
+    if(exact){
+      unified=exact.shape;
+      _keep.push(...exact.keep);
+      tSew=tUnify=performance.now();
+      nasLog('DBG',`OCCT: exact B-Rep (${obj.type==='csg'?'CSG history':'primitives'}, ${(tUnify-t0).toFixed(0)} ms)`);
+    }else{
+      if(nTris>_OCCT_MAX_TRIS){
+        _qfSetStatus(`⚠ ${nTris} triangles > ${_OCCT_MAX_TRIS} facet limit`,'var(--danger)');
+        nasLog('WARN',`OCCT: ${nTris} triangles exceed the facet limit and no exact B-Rep matched`);
+        return;
       }
-      _occtDrop(poly,q0,q1,q2);
+      // Fallback: triangles → planar faces → sewing → UnifySameDomain.
+      const sew=new oc.BRepBuilderAPI_Sewing(1e-4,true,true,true,false);
+      _keep.push(sew);
+      for(let i=0;i<pos.length;i+=9){
+        const q0=new oc.gp_Pnt_3(pos[i],pos[i+1],pos[i+2]);
+        const q1=new oc.gp_Pnt_3(pos[i+3],pos[i+4],pos[i+5]);
+        const q2=new oc.gp_Pnt_3(pos[i+6],pos[i+7],pos[i+8]);
+        const poly=new oc.BRepBuilderAPI_MakePolygon_3(q0,q1,q2,true);
+        if(poly.IsDone()){
+          const mf=new oc.BRepBuilderAPI_MakeFace_15(poly.Wire(),true);
+          const fc=mf.Face();
+          sew.Add(fc);
+          _occtDrop(fc,mf);
+        }
+        _occtDrop(poly,q0,q1,q2);
+      }
+      const prog=new oc.Handle_Message_ProgressIndicator_1();
+      sew.Perform(prog);
+      _occtDrop(prog);
+      tSew=performance.now();
+      const shell=oc.TopoDS.Shell_1(sew.SewedShape());
+      const mkSolid=new oc.BRepBuilderAPI_MakeSolid_3(shell);
+      const solid=mkSolid.Solid();
+      const unify=new oc.ShapeUpgrade_UnifySameDomain_2(solid,true,true,true);
+      unify.Build();
+      unified=unify.Shape();
+      _keep.push(unify,unified);
+      _occtDrop(shell,mkSolid,solid);
+      tUnify=performance.now();
+      nasLog('DBG',`OCCT: facets (${nTris} triangles, sew ${(tSew-t0).toFixed(0)} ms, unify ${(tUnify-tSew).toFixed(0)} ms)`);
     }
-    const prog=new oc.Handle_Message_ProgressIndicator_1();
-    sew.Perform(prog);
-    _occtDrop(prog);
-    const tSew=performance.now();
-    // 2. shell → solid → UnifySameDomain (coplanar facets → real faces)
-    const shell=oc.TopoDS.Shell_1(sew.SewedShape());
-    const mkSolid=new oc.BRepBuilderAPI_MakeSolid_3(shell);
-    const solid=mkSolid.Solid();
-    const unify=new oc.ShapeUpgrade_UnifySameDomain_2(solid,true,true,true);
-    unify.Build();
-    const unified=unify.Shape();
-    _keep.push(unify,unified);
-    _occtDrop(shell,mkSolid,solid);
-    const tUnify=performance.now();
     // 3. [v5] Plan multi-passes sur le B-Rep : recensement des arêtes vives de la
     //    forme COURANTE à chaque passe (convexes/concaves, verticales, tangentes
     //    G1 écartées), appariement géométrique des chaînes piquées (robuste aux
     //    arêtes fusionnées par UnifySameDomain ET raccourcies par une passe
     //    précédente), construction + validation + repli par passe.
-    const tol=Math.max(0.02,diag*0.0015);
+    const tol=Math.max(0.02,diag*0.0015,exact?1.5*exact.sagitta:0);
     const passes=_qfBuildPlan(!!selectedOnly,sel,mainFin,cornerFin,cMode,tol);
     const plan=_occtRunPlan(oc,unified,passes,{tol,isFatal:_occtIsFatal});
     _keep.push(...plan.keep);
@@ -1834,7 +2339,7 @@ async function _occtFilletAll(selectedOnly){
     // se voit enfin comme un plan, pas comme un arrondi (la v4 soudait tout puis
     // moyennait les normales à travers les arêtes vives). Aux raccords tangents
     // (congé → face plane) les normales coïncident déjà : transition lisse.
-    const dPos=[], dIdx=[]; let dOff=0;
+    const dPos=[], dIdx=[], dNrm=[]; let dOff=0;
     const fex=new oc.TopExp_Explorer_2(result,oc.TopAbs_ShapeEnum.TopAbs_FACE,oc.TopAbs_ShapeEnum.TopAbs_SHAPE);
     while(fex.More()){
       const face=oc.TopoDS.Face_1(fex.Current());
@@ -1844,12 +2349,29 @@ async function _occtFilletAll(selectedOnly){
         const tri=triH.get(),trsf=loc.Transformation();
         const rev=face.Orientation_1()===oc.TopAbs_Orientation.TopAbs_REVERSED;
         const nv=tri.NbNodes(),nt=tri.NbTriangles(),pts=new Float32Array(nv*3);
+        let surface=null,faceNormalsOk=true;
+        try{if(typeof tri.UVNode==='function'&&tri.HasUVNodes())surface=new oc.BRepAdaptor_Surface_2(face,true);}catch(_){}
         for(let i=1;i<=nv;i++){
           const nd=tri.Node(i), p=nd.Transformed(trsf);
           pts[(i-1)*3]=p.X();pts[(i-1)*3+1]=p.Y();pts[(i-1)*3+2]=p.Z();
           dPos.push(pts[(i-1)*3],pts[(i-1)*3+1],pts[(i-1)*3+2]);
+          let uv=null,props=null,normal=null,nx=NaN,ny=NaN,nz=NaN;
+          try{
+            if(surface){
+              uv=tri.UVNode(i);
+              props=new oc.BRepLProp_SLProps_1(surface,uv.X(),uv.Y(),1,1e-7);
+              if(props.IsNormalDefined()){
+                normal=props.Normal();const sign=rev?-1:1;
+                nx=normal.X()*sign;ny=normal.Y()*sign;nz=normal.Z()*sign;
+              }
+            }
+          }catch(_){}finally{_occtDrop(normal,props,uv);}
+          if(!Number.isFinite(nx+ny+nz))faceNormalsOk=false;
+          dNrm.push(nx,ny,nz);
           _occtDrop(p,nd);
         }
+        _occtDrop(surface);
+        if(!faceNormalsOk)for(let k=dOff*3;k<(dOff+nv)*3;k++)dNrm[k]=NaN;
         for(let i=1;i<=nt;i++){
           const t=tri.Triangle(i);
           let a=t.Value(1),b=t.Value(2),c=t.Value(3);
@@ -1896,7 +2418,22 @@ async function _occtFilletAll(selectedOnly){
       rGeo=new THREE.BufferGeometry();
       rGeo.setAttribute('position',new THREE.Float32BufferAttribute(dPos,3));
       rGeo.setIndex(dIdx);
-      isManifold=_weldAndCheckManifold(rGeo,3);
+      // Validate a separate topology mesh. Welding the display mesh here used
+      // to join OCCT faces again and smear planar normals into the fillets.
+      const checked=rGeo.clone();
+      try{
+        isManifold=_weldAndCheckManifold(checked,3);
+        for(const key of ['_nakedEdges','_overEdges','_nakedEdgePairs'])rGeo[key]=checked[key];
+        if(isManifold){
+          _nasNormalizeClosedMesh(rGeo,true);
+          const p=checked.attributes.position,map=new Map();
+          const key=(x,y,z)=>Math.round(x*1000)+','+Math.round(y*1000)+','+Math.round(z*1000);
+          for(let i=0;i<p.count;i++)map.set(key(p.getX(i),p.getY(i),p.getZ(i)),i);
+          const ids=new Uint32Array(dPos.length/3);let valid=true;
+          for(let i=0;i<ids.length;i++){const id=map.get(key(dPos[i*3],dPos[i*3+1],dPos[i*3+2]));if(id===undefined){valid=false;break;}ids[i]=id;}
+          if(valid)rGeo.userData.nasTopo=ids;
+        }
+      }finally{checked.dispose();}
     }
     if(_brepInvalid) isManifold=false; // signal B-Rep pré-triangulation, indépendant du check mesh
     if(!isManifold){
@@ -1907,43 +2444,37 @@ async function _occtFilletAll(selectedOnly){
       rGeo.dispose();throw new Error('Fillet/chamfer produced an invalid open mesh. The original shape was retained.');
     }
     rGeo.computeVertexNormals();
+    if(!_capped&&dNrm.length===rGeo.attributes.position.array.length){
+      const normal=rGeo.attributes.normal.array,ix=rGeo.index.array;
+      const sign=ix.some((v,i)=>v!==dIdx[i])?-1:1;
+      let count=0;
+      for(let i=0;i<dNrm.length;i+=3)if(Number.isFinite(dNrm[i]+dNrm[i+1]+dNrm[i+2])){
+        normal[i]=dNrm[i]*sign;normal[i+1]=dNrm[i+1]*sign;normal[i+2]=dNrm[i+2]*sign;count++;
+      }
+      rGeo.attributes.normal.needsUpdate=true;
+      rGeo.userData.qfSurfaceNormalCount=count;
+    }
     const cg=computeCenterOfGravity(rGeo);
     rGeo.translate(-cg.x,-cg.y,-cg.z);
     const _col=_softenColor(obj.color||'#6a8a6a');
-    const mat=new THREE.MeshPhongMaterial({color:_col,shininess:8,specular:0x1a1a1a,transparent:true,opacity:1,side:THREE.DoubleSide});
-    const rMesh=new THREE.Mesh(rGeo,mat);
-    rMesh.position.set(cg.x,cg.y,cg.z);rMesh.castShadow=true;
-    scene.add(rMesh);
-    objCnt++;
-    // Le facteur réellement appliqué apparaît dans le nom quand la taille a dû
-    // être réduite — sans ça l'info disparaît avec le panneau QF à la fermeture.
-    const sMin=Math.min(1,...plan.report.filter(r=>r.n).map(r=>r.scale));
-    let _suffix='';
-    if(sMin<0.999){
-      const _one=plan.report.filter(r=>r.n);
-      const _f=(_one.length===1&&_one[0].finishes.length===1)?(selectedOnly?sel[0].fin:mainFin):null;
-      _suffix=(_f&&_f.kind==='fillet'&&_f.law!=='var')?('_R'+(_f.R*sMin).toFixed(2))
-             :(_f&&_f.kind==='chamfer'&&_f.type==='sym')?('_C'+(_f.d*sMin).toFixed(2))
-             :('_x'+sMin.toFixed(2));
+    const data={obj,sourceGeometry,sourceMatrix,rGeo,cg,color:_col,opName,opLbl,planReport:plan.report,selectedOnly,sel,mainFin,
+      nEdges,nTris,outTris:(out.length/9)|0,defl,buildMs:Math.round(performance.now()-t0),
+      tSew:tSew-t0,tUnify:tUnify-tSew,tFillet:tFillet-tUnify,tMesh:tMesh-tFillet,exactSource:!!exact,key:previewKey};
+    if(previewOnly){
+      if(!_qfActive||_qfSrcObj!==obj||!objs.includes(obj)||obj.mesh.geometry!==sourceGeometry
+          ||!_qfSameSourcePose(obj,sourceMatrix)||_qfPreviewKey(selectedOnly)!==previewKey){
+        rGeo.dispose();throw new Error('Settings or source changed while computing — preview again');
+      }
+      try{_qfPreviewOpen(data);}
+      catch(e){_qfPreviewClose();throw e;}
+    }else{
+      try{_qfCommitResult(data);}
+      catch(e){
+        if(!objs.some(o=>o.mesh?.geometry===rGeo)
+            &&!scene.children.some(child=>child.geometry===rGeo))rGeo.dispose();
+        throw e;
+      }
     }
-    // nom d'après ce qui a VRAIMENT été construit (une passe de coins vide ne compte pas)
-    const _kinds=new Set(plan.report.filter(r=>r.n&&r.applied).map(r=>r.kind));
-    const _base=_kinds.size>1?'Finish':_kinds.has('chamfer')?'Chamfer':'Fillet';
-    const ro={id:objCnt,name:'OCCT_'+_base+'_'+objCnt+_suffix,type:'csg',mesh:rMesh,isHole:false,color:_col,isOcctResult:true,isManifold,
-              occtFinish:{label:opLbl,passes:plan.report.filter(r=>r.n).map(r=>({label:r.label,kind:r.kind,finishes:r.finishes,edges:r.applied,scale:+r.scale.toFixed(3)}))}};
-    if(GeometryPool.initialized){ro._poolSlot=GeometryPool.geoStore(rGeo);updPoolStats();}
-    scene.remove(obj.mesh);obj.mesh.geometry.dispose();obj.mesh.material.dispose();
-    objs=objs.filter(x=>x!==obj);
-    objs.push(ro);selObjs=[ro];
-    updProps();updOList();updStats();
-    const dt=Math.round(performance.now()-t0);
-    const _fmtMs=ms=>ms<1000?Math.round(ms)+'ms':(ms/1000).toFixed(1)+'s';
-    const _applied=[...new Set(plan.report.filter(r=>r.n).flatMap(r=>r.appliedLabels))].join(' + ');
-    nasLog('OCCT',`✓ ${opName} ${opLbl} — ${nEdges} edge(s) in ${plan.report.filter(r=>r.n).length} B-Rep pass(es)`
-      +(sMin<0.999?` — applied ${_applied} (×${sMin.toFixed(2)}, largest feasible)`:'')
-      +` — ${nTris}→${(out.length/9)|0} tris, defl=${defl.toFixed(3)} — ⏱ ${_fmtMs(dt)}`);
-    nasLog('DBG',`  detail: sewing ${_fmtMs(tSew-t0)} · unify ${_fmtMs(tUnify-tSew)} · ${opName} ${_fmtMs(tFillet-tUnify)} · meshing ${_fmtMs(tMesh-tFillet)}`);
-    _qfExit();
   }catch(e){
     const raw=String(e&&e.message||e);
     // [04/09] Ce build d'opencascade.js ne déclarait pas __cxa_is_pointer_type /
@@ -1965,5 +2496,6 @@ async function _occtFilletAll(selectedOnly){
     _occtDrop(..._keep);
     geo.dispose();hideSpinner();
   }
+  }finally{_qfBusy=false;}
 }
 // ══ Fin OCCT All-Edges Fillet ═════════════════════════════════════════════

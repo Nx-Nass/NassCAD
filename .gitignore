@@ -42,3 +42,21 @@ node_modules/
 *.before-*
 *.orig
 *.rej
+
+# Generated packages, dependencies and local publication assets
+/RELEASE_ASSETS/
+/NASSCAD-4.7.0-AGPL-source.zip
+/SHA256SUMS.txt
+**/dist/
+**/work/
+**/.npm-cache/
+**/.electron-cache/
+**/.electron-builder-cache/
+/DESKTOP_SOURCE/native-deps/
+/DESKTOP_SOURCE/runtime/
+/DESKTOP_SOURCE/openscad-native/*
+!/DESKTOP_SOURCE/openscad-native/SOURCE.txt
+!/DESKTOP_SOURCE/openscad-native/COPYING
+/Medusa_Engine_MSVC_3.1/*.exe
+/Medusa_Engine_MSVC_3.1/*.dll
+*.bak_*

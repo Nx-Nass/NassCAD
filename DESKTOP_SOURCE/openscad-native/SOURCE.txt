@@ -1,0 +1,3 @@
+OpenSCAD 2026.07.26, GPL-2.0-or-later.
+Binary https://files.openscad.org/snapshots/OpenSCAD-2026.07.26-x86-64.zip
+Source https://github.com/openscad/openscad/tree/04834adb1ba3c9a6e4160747c91cbadbce9c37b3

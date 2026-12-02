@@ -1,6 +1,9 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 const listeners = new Map();
 ipcRenderer.on('nasscad:medusa-frame', (_event,id,frame) => listeners.get(id)?.(frame));
+// [20/11] OpenSCAD : lignes de console du moteur (thread Node, cf. openscad-host.cjs)
+const openscadLines = new Map();
+ipcRenderer.on('nasscad:openscad-line', (_event,id,line,err) => openscadLines.get(id)?.(line,err));
 contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
   prepareStepFile:file=>{const selected=webUtils.getPathForFile(file);return selected?ipcRenderer.invoke('nasscad:prepare-step-file',selected,file.size,file.lastModified):Promise.resolve(null);},
@@ -19,5 +22,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   medusaSubscribe: (id,callback) => { listeners.set(id,callback); },
   medusaUnsubscribe: id => listeners.delete(id),
   medusaAck: id => ipcRenderer.send('nasscad:medusa-ack',id),
-  medusaCancel: id => ipcRenderer.send('nasscad:medusa-cancel',id)
+  medusaCancel: id => ipcRenderer.send('nasscad:medusa-cancel',id),
+  openscadRun: (job,onLine) => { openscadLines.set(job.id,onLine); return ipcRenderer.invoke('nasscad:openscad-run',job).finally(()=>openscadLines.delete(job.id)); },
+  openscadStop: () => ipcRenderer.send('nasscad:openscad-stop')
 });

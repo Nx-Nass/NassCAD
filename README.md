@@ -75,48 +75,58 @@ Requires a modern browser with WebGL and WebAssembly: Chrome 90+, Firefox 90+, S
 
 ---
 
+## Current source update — 2 December 2026
+
+The current 4.7.0 source includes the latest MEDUSA proving-ground application,
+integrated OpenSCAD editing, preview and rendering, and the updated manuals.
+OpenSCAD runs through WebAssembly in the browser and the official native engine
+in Windows desktop builds. Bundled libraries include MCAD, BOSL, BOSL2 and
+NopSCADlib; build provenance and notices are in SOURCE.md and THIRD-PARTY.md.
+
+The JavaScript modules were consolidated on 24 November 2026 into
+`nasscad-core.js`, `nasscad-exchange.js` and `nasscad-ui.js`.
+Keep the application, workers, WASM files and OpenSCAD ZIP assets together.
+The older AGPL release downloads remain historical; this source update does
+not replace the published installers or create a release.
+
 ## 🗂 Repository layout
 
 ```
-NASSCAD_V4_7_0.htm          Application — the single entry point
+NASSCAD_V4_7_0.htm          Browser application entry point
+nasscad-core.js             MEDUSA bridge and structured logging
+nasscad-exchange.js         STEP, IGES, IFC and mesh import/export
+nasscad-ui.js               NassScript, generators, materials and application UI
+nasscad-openscad.js         OpenSCAD editor and integration
+nasscad-openscad-worker.js  Browser OpenSCAD worker
+nasscad-handoff.js          Application handoff support
+openscad.js / openscad.wasm OpenSCAD browser runtime
+openscad-*.zip              Bundled libraries, fonts and WASM build provenance
+openscad-examples.json      OpenSCAD examples
+nasscad-manifold-wasm.js    Browser boolean engine
 three.js                    Renderer
-nasscad-desktop.js          Desktop MEDUSA status and log panel
-nasscad-medusa-bridge.js    Desktop internal-pipe transport for MEDUSA requests
-nasscad-audit-fixes.js      Application fixes used by the published build
-nasscad-object-range.js    Object range tools
-nasscad-manifold-wasm.js    Browser boolean fallback
 nasscad-fonts.js            Bundled typefaces
-nasscad-draco.js            Draco codec (GLB/glTF)
-nasscad-gens.js             Generators: Sketch, Screw, Nut, Gear, Pipe, CircularText
-nasscad-io.js               Import / export pipeline
-nasscad-materials.js        Material library
-nasscad-buildvolume.js      Build volume (28 printers) and world grid
-nasscad_logs.js             Structured logging
-nasscad_occt_wasm.js        OCCT glue layer
-nassscript.js               NassScript console
+nasscad-draco.js            Draco codec
+occt-import-js.js           OCCT import bridge
+occt-loader-b64.js          OpenCASCADE loader
+nasscad_occt_wasm.js        OpenCASCADE glue layer
+opencascade.wasm.wasm       OpenCASCADE WebAssembly
+opencascade.wasm.data.js    OpenCASCADE file:// fallback
+quick-fillet.js             B-Rep fillets and chamfers
+web-ifc-api-iife.js          IFC engine
+nasscad-ifc-wasm.js         Embedded IFC WebAssembly
+nasscad-analytics.js        Analytics enabled only on the hosted domain
+nass-demo-*.js              NassScript demos
 nasscript_doc.html          NassScript documentation
-nasscad_user_manual.html    Illustrated user manual
-NASSCAD_User_Manual_EN.pdf  Printable user manual
-nass-demo-solar.js          NassScript solar-system demo
-nass-demo-engine.js         NassScript engine demo
-occt-import-js.js           occt-import-js bridge
-occt-loader-b64.js          OCCT loader
-opencascade.wasm.wasm       OpenCASCADE compiled to WebAssembly (66 MB)
-opencascade.wasm.data.js    OpenCASCADE data file (88 MB)
-quick-fillet.js             Fillet / chamfer (OCCT)
-step-import.js              STEP reader
-step-export.js              STEP AP242 writer
-step-declare.js             STEP declarations
-step-xcaf.js                XCAF — colours, PMI, assembly structure
-ifc-import.js               IFC reader (web-ifc, in the browser)
-ifc-export.js               IFC4 writer
-web-ifc-api-iife.js         web-ifc engine
-nasscad-ifc-wasm.js         web-ifc WebAssembly, embedded
-web-ifc-LICENSE.md          web-ifc license (MPL 2.0)
-MEDUSA_SOURCE/              MEDUSA engine — C++ source (nasscad_medusa.cpp)
-DEPLOY_WINDOWS_11_MSVC/     Medusa_Engine_MSVC.zip — MEDUSA, MSVC build (source + CMake + vcpkg)
-DEPLOY_UBUNTU_LINUX/        DEPLOY_UBUNTU.zip      — MEDUSA, native Ubuntu installer
-DEPLOY_UBUNTU_WSL/          DEPLOY_UBUNTU_WSL.zip  — MEDUSA, WSL deployment
+nasscad_user_manual.html    Illustrated manual
+NASSCAD_User_Manual_EN.pdf  Printable manual
+NASSCAD_Benchmark.js        Interactive import/export benchmark
+NASSCAD_Manifold_Audit.js   Interactive topology audit
+DESKTOP_SOURCE/             Electron shell, Windows build scripts and native source
+MEDUSA_SOURCE/              Current MEDUSA C++ source
+WEBSITE_SOURCE/             Website pages and artwork
+DEPLOY_WINDOWS_11_MSVC/     Current Windows MEDUSA source/build bundle
+DEPLOY_UBUNTU_LINUX/        Historical Ubuntu bundle
+DEPLOY_UBUNTU_WSL/          Historical WSL bundle
 ```
 
 ---
@@ -135,7 +145,7 @@ MEDUSA is a small native binary that runs **on your own machine** and listens on
 
 **Engine log — on demand, not on disk.** MEDUSA writes no log file. The last 20 000 lines are kept in memory and served as plain text by `GET /log?n=<max>` — the jellyfish button in the NASSCAD Logs panel pulls them into the panel, next to the browser-side log of the same session. Pass `--logfile` to also write a timestamped `medusa-logs-<date>.txt`, as earlier builds did.
 
-The C++ source is readable in [`MEDUSA_SOURCE/`](MEDUSA_SOURCE/). Build bundles are zipped in the `DEPLOY_*` folders — extract the one for your platform:
+The current C++ source is readable in [`MEDUSA_SOURCE/`](MEDUSA_SOURCE/) and [`DESKTOP_SOURCE/native/`](DESKTOP_SOURCE/native/). The Windows MSVC bundle is synchronized with this source. The Ubuntu and WSL bundles are retained as historical deployments and have not been rebuilt or validated with this update:
 
 | Target | Zip | Contents |
 |--------|-----|----------|

@@ -4,17 +4,23 @@ const repo=path.resolve(__dirname,'..','..');
 (async()=>{
  const html=fs.readFileSync(path.join(repo,'NASSCAD_V4_7_0.htm'),'utf8');
  assert.match(html,/name="license" content="AGPL-3.0-only/);
- assert.match(html,/id="nass-license-info"/);assert.match(html,/feedback\.html/);
+ assert.ok(/href="license\.html(?:#third-party)?"/.test(html),'Local license link is present');assert.ok(/feedback\.html/.test(html),'Feedback link is present');
  const vm=require('node:vm');let scripts=0;
  for(const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)){
   if(/\bsrc=|application\/ld\+json/.test(m[1]))continue;
   new vm.Script(m[2],{filename:`inline-${++scripts}.js`});
  }
- const app=await _electron.launch({executablePath:require('electron'),args:[path.join(repo,'DESKTOP_SOURCE'),'--user-data-dir='+path.resolve(repo,'DESKTOP_SOURCE/work/ui-regression-profile')],timeout:60000});
+ // Isolate appData too: the current shell migrates legacy userData under appData.
+ const harness=path.join(repo,'DESKTOP_SOURCE/work/ui-regression-harness');
+ const appData=path.join(harness,'appdata');
+ fs.mkdirSync(appData,{recursive:true});
+ fs.writeFileSync(path.join(harness,'package.json'),JSON.stringify({name:'nasscad-regression',version:'1.0.0',main:'main.cjs'}));
+ fs.writeFileSync(path.join(harness,'main.cjs'),`const {app}=require('electron');app.setPath('appData',${JSON.stringify(appData)});app.setPath('userData',${JSON.stringify(path.join(appData,'nasscad-regression'))});require(${JSON.stringify(path.join(__dirname,'main.cjs'))});`);
+ const app=await _electron.launch({executablePath:process.env.NASSCAD_ELECTRON||require('electron'),args:[harness],timeout:60000});
  const errors=[];
  try{
   const page=await app.firstWindow({timeout:60000});page.on('pageerror',e=>errors.push(e.message));
-  await page.waitForLoadState('load');await page.waitForFunction(()=>window.NASSWelcome&&window.stepCacheClear);
+  await page.waitForLoadState('load');await page.waitForFunction(()=>window.NASSWelcome&&window.stepCacheClear&&window.NASSOpenSCAD);
   assert.equal(await page.locator('#nass-welcome').isVisible(),false);
   await page.locator('#welcome-mi').click();assert.equal(await page.locator('#nass-welcome').isVisible(),true);
   await page.keyboard.press('Escape');assert.equal(await page.locator('#nass-welcome').isVisible(),false);

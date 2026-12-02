@@ -1,15 +1,15 @@
 {
   "name": "nasscad-ui-test",
   "version": "4.7.0",
-  "description": "NASSCAD — local 3D CAD with integrated MEDUSA; AGPLv3",
+  "description": "NASSCAD with integrated MEDUSA",
   "author": "NASSCAD",
   "private": true,
   "main": "electron/main.cjs",
   "scripts": {
-    "build:medusa": "powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1",
+    "start": "electron .",
     "pack": "electron-builder --win --x64 --dir",
     "dist": "electron-builder --win --x64",
-    "start": "electron .",
+    "build:medusa": "powershell -NoProfile -ExecutionPolicy Bypass -File electron/build-medusa.ps1",
     "test:ui": "node electron/test-current-ui.cjs"
   },
   "devDependencies": {
@@ -28,45 +28,53 @@
       "electron/main.cjs",
       "electron/preload.cjs",
       "electron/supervisor.cjs",
-      "electron/medusa-pipe.cjs",
       "package.json",
-      "LICENSE.txt",
-      "SOURCE.md"
+      "electron/medusa-pipe.cjs",
+      "electron/openscad-native.cjs"
     ],
     "extraResources": [
       {
         "from": "..",
         "to": "nasscad",
         "filter": [
-          "NASSCAD_V4_7_0.htm",
+          "*.htm",
+          "*.html",
           "*.js",
           "*.wasm",
           "*.pdf",
           "*.png",
           "*.ico",
           "*.css",
-          "nasscad_user_manual.html",
-          "nasscript_doc.html",
-          "license.html",
-          "LICENSE",
+          "openscad-*.zip",
+          "openscad-examples.json",
           "LICENSE.txt",
-          "LICENSING.md",
           "THIRD-PARTY.md",
           "SOURCE.md",
-          "web-ifc-LICENSE.md"
+          "web-ifc-LICENSE.md",
+          "!opencascade.wasm.data.js",
+          "!*.bak.*",
+          "!*.bak"
         ]
       },
       {
-        "from": "runtime/medusa",
+        "from": "../Medusa_Engine_MSVC_3.1/Nasscad_Medusa_Engine_3.1.exe",
+        "to": "medusa/Medusa_Internal.exe"
+      },
+      {
+        "from": "../Medusa_Engine_MSVC_3.1",
         "to": "medusa",
         "filter": [
-          "**/*"
+          "*.dll"
         ]
+      },
+      {
+        "from": "openscad-native",
+        "to": "openscad-native"
       }
     ],
     "asar": true,
     "win": {
-      "icon": "Nasscad_V4.ico",
+      "icon": "../Nasscad_V4.ico",
       "target": [
         {
           "target": "nsis",
@@ -95,8 +103,8 @@
       "selectPerMachineByDefault": true,
       "allowElevation": true,
       "createStartMenuShortcut": true,
-      "installerIcon": "Nasscad_V4.ico",
-      "uninstallerIcon": "Nasscad_V4.ico",
+      "installerIcon": "../Nasscad_V4.ico",
+      "uninstallerIcon": "../Nasscad_V4.ico",
       "installerHeader": "installer/header.bmp",
       "installerSidebar": "installer/sidebar.bmp",
       "uninstallerSidebar": "installer/sidebar.bmp",
@@ -104,10 +112,9 @@
       "license": "../LICENSE.txt"
     },
     "portable": {
-      "artifactName": "NASSCAD-${version}-Portable-${arch}.${ext}"
-    },
-    "electronVersion": "44.6.0",
-    "npmRebuild": false
+      "artifactName": "NASSCAD-${version}-Portable-${arch}.${ext}",
+      "unpackDirName": true
+    }
   },
   "license": "AGPL-3.0-only"
 }

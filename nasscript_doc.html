@@ -1,8 +1,6 @@
 <!doctype html>
 <html lang="en">
 <head>
-<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
-
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="NassScript API reference for NASSCAD 4.7.0 MEDUSA: source-based function index, verified runtime contracts and ready-to-paste scripts.">
@@ -18,7 +16,10 @@
 <meta property="og:url" content="https://www.nasscad.com/nasscript_doc.html">
 <meta property="og:image" content="https://www.nasscad.com/og-image.png">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600;700&display=swap">
-<!-- GA4 — audience measurement on nasscad.com only; never on local copies or other hosts. -->
+<!-- GA4 — production host only. Never loaded when the visit comes from a school
+     portal (ClassLink, Clever, Google Classroom, Schoology, Canvas), with ?edu=1,
+     after an opt-out (?analytics=off or the switch on /privacy.html), or when the
+     browser sends Global Privacy Control / Do Not Track. See /privacy.html. -->
 <script>
   (function() {
     if (!/^(?:www\.)?nasscad\.com$/i.test(window.location.hostname)) return;
@@ -757,7 +758,7 @@ scriptLog(selObjs.length + <span class="s">' object(s) selected'</span>);</pre>
       <div class="api">
         <div class="row" data-k="togglequickfillet fillet chamfer edges pick">
           <div class="sig"><b>toggleQuickFillet</b>()</div>
-          <div class="desc">Enters Quick Fillet: edge-chain scanning, mouse picking, radius, then round or chamfer on picked edges or all of them. <strong>Interactive only</strong> — there is no scriptable equivalent.</div>
+          <div class="desc">Enters Fillet / Chamfer: edge-chain scanning, mouse picking, radius, then round or chamfer on picked edges or all of them. <strong>Interactive only</strong> — there is no scriptable equivalent.</div>
           <div class="tags"><span class="t t-occt">OCCT</span><span class="t t-dom">DOM</span></div>
         </div>
         <div class="row" data-k="occtload kernel wasm handle oc">
@@ -1193,7 +1194,8 @@ plate.mesh.updateMatrixWorld(<span class="k">true</span>);
 <span class="k">const</span> thk = bb.max.y - bb.min.y;
 <span class="k">const</span> cy  = (bb.max.y + bb.min.y) / 2;
 
-setHoleMode(<span class="k">true</span>);
+<span class="k">const</span> creationHole = isHoleMode;              <span class="c">// setHoleMode also sets the creation mode: restore it at the end</span>
+selObjs = []; setHoleMode(<span class="k">false</span>);              <span class="c">// creation mode: solid (the plate keeps its state)</span>
 <span class="k">const</span> holes = [];
 <span class="k">for</span>(<span class="k">let</span> x = bb.min.x + MARGIN; x &lt;= bb.max.x - MARGIN + 1e-6; x += PITCH){
   <span class="k">for</span>(<span class="k">let</span> z = bb.min.z + MARGIN; z &lt;= bb.max.z - MARGIN + 1e-6; z += PITCH){
@@ -1207,11 +1209,11 @@ setHoleMode(<span class="k">true</span>);
     holes.push(t);
   }
 }
-setHoleMode(<span class="k">false</span>);
-
+selObjs = holes; setHoleMode(<span class="k">true</span>);           <span class="c">// turn the cutters into holes</span>
 selObjs = [plate, ...holes];
 updProps(); updOList(); updCSG();
 <span class="k">await</span> doCSG(<span class="s">'subtract'</span>);
+isHoleMode = creationHole; updProps();
 <span class="k">return</span> holes.length + <span class="s">' holes Ø'</span> + D + <span class="s">' mm'</span>;</pre>
       </div>
 
@@ -1220,7 +1222,8 @@ updProps(); updOList(); updCSG();
 <pre><span class="k">const</span> N = 8, PCD = 80, D = 8, H = 30;   <span class="c">// count, pitch circle Ø, hole Ø, height</span>
 
 <span class="k">await</span> undoPush(<span class="s">'bolt circle'</span>);
-setHoleMode(<span class="k">true</span>);
+<span class="k">const</span> creationHole = isHoleMode;              <span class="c">// setHoleMode also sets the creation mode: restore it at the end</span>
+selObjs = []; setHoleMode(<span class="k">false</span>);              <span class="c">// creation mode: solid</span>
 <span class="k">const</span> made = [];
 <span class="k">for</span>(<span class="k">let</span> i = 0; i &lt; N; i++){
   scriptCheckStop();
@@ -1232,8 +1235,8 @@ setHoleMode(<span class="k">true</span>);
   _invalidateBbox(t.mesh);
   made.push(t);
 }
-setHoleMode(<span class="k">false</span>);
-selObjs = made; updProps(); updOList(); updStats();
+selObjs = made; setHoleMode(<span class="k">true</span>);            <span class="c">// convert them to holes</span>
+isHoleMode = creationHole; updProps(); updOList(); updStats();
 <span class="k">return</span> `${N} holes Ø${D} on Ø${PCD}`;</pre>
       </div>
 

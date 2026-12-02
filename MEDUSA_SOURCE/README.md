@@ -1,18 +1,16 @@
-# MEDUSA engine — C++ source
+# MEDUSA engine source
 
-`nasscad_medusa.cpp` is the whole NASSCAD native engine in a single file. It runs on your own machine and listens only on 127.0.0.1:
+The current `nasscad_medusa.cpp` is identical to
+`../DESKTOP_SOURCE/native/nasscad_medusa.cpp` and the C++ file in
+`../DEPLOY_WINDOWS_11_MSVC/Medusa_Engine_MSVC.zip`.
 
-- **Boolean CSG** with Manifold: union, subtraction, intersection, whole CSG trees
-- **STEP and IFC reading and tessellation** with OpenCASCADE
-- **Multithreading** with oneTBB
-- Mesh welding and repair, on-demand engine log (`GET /log`)
+The Windows app starts MEDUSA through an internal pipe. The standalone engine
+also supports the local HTTP companion used by the browser edition. Features
+include native multithreaded CSG, STEP/IFC processing and geometry repair.
 
-It is the same file as in the three build bundles. To build it, extract the bundle for your platform:
+For the standalone MSVC build, extract the Windows bundle and read BUILD.md.
+For the desktop build, follow ../DESKTOP_SOURCE/README.md.
+The Ubuntu and WSL bundles are historical and were not rebuilt in this update.
 
-| Platform | Bundle | Start with |
-|----------|--------|------------|
-| Windows 11 (MSVC) | `DEPLOY_WINDOWS_11_MSVC/Medusa_Engine_MSVC.zip` | `BUILD.md` |
-| Ubuntu | `DEPLOY_UBUNTU_LINUX/DEPLOY_UBUNTU.zip` | `install-linux.sh` |
-| Windows through WSL | `DEPLOY_UBUNTU_WSL/DEPLOY_UBUNTU_WSL.zip` | `deploy.bat` |
-
-NassLab source in this revision is licensed under **AGPL-3.0-only**; see the root [LICENSE](../LICENSE) and [LICENSING.md](../LICENSING.md). Dependencies retain their own licenses.
+NassLab code is AGPL-3.0-only; see ../LICENSE and ../LICENSING.md.
+Dependencies retain their licenses; see ../THIRD-PARTY.md.
